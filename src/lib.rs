@@ -16,6 +16,10 @@
 //! as a whole is driven over the real contract.
 
 pub mod clean;
+// The command line is for people and tools on the host. The component has no
+// standard input to read.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod cli;
 
 pub use clean::{Rules, clean};
 
@@ -41,6 +45,19 @@ pub fn flag(value: Option<&str>, default: bool) -> bool {
     }
 }
 
+/// The name of every rule, as `backend.toml` declares its `[[options]]`, in
+/// the order the rules are listed there.
+pub const RULE_NAMES: [&str; 8] = [
+    "normalize_unicode",
+    "remove_fillers",
+    "remove_filler_words",
+    "dedupe_words",
+    "fix_punctuation",
+    "collapse_whitespace",
+    "sentence_case",
+    "vocabulary_spelling",
+];
+
 /// Build the [`Rules`] a request runs under from its option headers.
 ///
 /// `lookup` resolves an option name to its value, so this is testable without a
@@ -52,12 +69,39 @@ pub fn rules_from_options(lookup: impl Fn(&str) -> Option<String>) -> Rules {
     Rules {
         normalize_unicode: read("normalize_unicode", d.normalize_unicode),
         remove_fillers: read("remove_fillers", d.remove_fillers),
+        remove_filler_words: read("remove_filler_words", d.remove_filler_words),
         dedupe_words: read("dedupe_words", d.dedupe_words),
         fix_punctuation: read("fix_punctuation", d.fix_punctuation),
         collapse_whitespace: read("collapse_whitespace", d.collapse_whitespace),
         sentence_case: read("sentence_case", d.sentence_case),
         vocabulary_spelling: read("vocabulary_spelling", d.vocabulary_spelling),
     }
+}
+
+/// The lists the rules go by, as the JSON that `fillers.json` holds.
+///
+/// One place for another tool to read them from: a scorer that must not count
+/// "um" as a word, or a script that prepares transcripts. `just lists` writes
+/// the file, and a test fails when the file and the lists differ.
+#[must_use]
+pub fn lists_json() -> String {
+    let phrases: Vec<String> = clean::FILLER_WORDS
+        .iter()
+        .map(|(words, _)| words.join(" "))
+        .collect();
+    let lists = serde_json::json!({
+        "tidy": env!("CARGO_PKG_VERSION"),
+        "sounds": clean::FILLERS,
+        "kept_sounds": clean::KEPT_SOUNDS,
+        "units_after_a_number": clean::UNITS,
+        "doubles": clean::LEGITIMATE_DOUBLES,
+        "number_words": clean::NUMBER_WORDS,
+        "spoken_signs": clean::SPOKEN_SIGNS,
+        "filler_words": phrases,
+    });
+    let mut text = serde_json::to_string_pretty(&lists).unwrap_or_default();
+    text.push('\n');
+    text
 }
 
 /// Extract the `text` field from a `POST /v1/process` body.
@@ -267,7 +311,10 @@ mod component {
 
 #[cfg(test)]
 mod tests {
-    use super::{Rules, flag, header, parse_process_body, parse_vocabulary, rules_from_options};
+    use super::{
+        RULE_NAMES, Rules, flag, header, lists_json, parse_process_body, parse_vocabulary,
+        rules_from_options,
+    };
 
     fn headers(pairs: &[(&str, &str)]) -> Vec<(String, Vec<u8>)> {
         pairs
@@ -311,6 +358,78 @@ mod tests {
                 remove_fillers: false,
                 ..Rules::default()
             }
+        );
+    }
+
+    /// The one rule that removes words waits to be asked for.
+    #[test]
+    fn the_filler_words_are_off_until_switched_on() {
+        assert!(!rules_from_options(|_| None).remove_filler_words);
+        let rules =
+            rules_from_options(|name| (name == "remove_filler_words").then(|| "true".to_string()));
+        assert_eq!(
+            rules,
+            Rules {
+                remove_filler_words: true,
+                ..Rules::default()
+            }
+        );
+    }
+
+    /// Every name in [`RULE_NAMES`] is an option the request is read for:
+    /// sending the opposite of its default changes the rules.
+    #[test]
+    fn every_rule_name_is_read_from_the_options() {
+        for name in RULE_NAMES {
+            let flipped = !default_of(name);
+            let rules = rules_from_options(|asked| (asked == name).then(|| flipped.to_string()));
+            assert_ne!(rules, Rules::default(), "{name} is not read");
+        }
+    }
+
+    /// The manifest is what the settings app shows and what the daemon sends
+    /// when the user has set nothing, so its defaults have to be the code's.
+    #[test]
+    fn the_manifest_declares_every_rule_with_its_default() {
+        let manifest = include_str!("../backend.toml");
+        assert_eq!(
+            manifest.matches("[[options]]").count(),
+            RULE_NAMES.len(),
+            "backend.toml and RULE_NAMES list different rules"
+        );
+        for name in RULE_NAMES {
+            let declared = manifest
+                .split("[[options]]")
+                .find(|option| option.contains(&format!("name = \"{name}\"")))
+                .unwrap_or_else(|| panic!("backend.toml has no option {name}"));
+            let default = format!("default = {}", default_of(name));
+            assert!(declared.contains(&default), "{name}: expected {default}");
+        }
+    }
+
+    fn default_of(name: &str) -> bool {
+        let rules = Rules::default();
+        match name {
+            "normalize_unicode" => rules.normalize_unicode,
+            "remove_fillers" => rules.remove_fillers,
+            "remove_filler_words" => rules.remove_filler_words,
+            "dedupe_words" => rules.dedupe_words,
+            "fix_punctuation" => rules.fix_punctuation,
+            "collapse_whitespace" => rules.collapse_whitespace,
+            "sentence_case" => rules.sentence_case,
+            "vocabulary_spelling" => rules.vocabulary_spelling,
+            other => panic!("{other} is not a rule"),
+        }
+    }
+
+    /// `fillers.json` is what other tools read. It is written by `just lists`
+    /// and has to be written again when a list or the version changes.
+    #[test]
+    fn the_lists_file_is_what_the_rules_go_by() {
+        assert_eq!(
+            lists_json(),
+            include_str!("../fillers.json"),
+            "fillers.json is out of date: run `just lists`"
         );
     }
 
