@@ -881,7 +881,26 @@ fn stutters(
     !two_sentences && !in_term
 }
 
-/// Mark the second copy of each stutter in `tokens` as cut.
+/// Whether a token was broken off: it ends in a hyphen or a dash.
+fn broken_off(token: &str) -> bool {
+    token.ends_with(['-', '\u{2013}', '\u{2014}'])
+}
+
+/// Hand what the first token of a broken-off copy opened with to the same
+/// token of the copy that stays: its opening quotation mark or bracket, and
+/// its capital where it `opens` the sentence.
+fn hand_on(from: &str, to: &mut String, opens: bool) {
+    if opens && starts_upper(from) {
+        capitalize(to);
+    }
+    let opening = from.find(char::is_alphanumeric).unwrap_or(0);
+    if to.starts_with(char::is_alphanumeric) {
+        to.insert_str(0, &from[..opening]);
+    }
+}
+
+/// Mark one copy of each stutter in `tokens` as cut: the second, unless the
+/// first is the one that was broken off.
 fn cut_repeats(tokens: &mut [Token], vocabulary: &[String]) {
     let (mut live, mut spans) = standing(tokens, vocabulary);
     let mut at = 0;
@@ -893,16 +912,37 @@ fn cut_repeats(tokens: &mut [Token], vocabulary: &[String]) {
             at += 1;
             continue;
         };
-        for &second in &live[at + len..at + 2 * len] {
-            tokens[second].cut = Some(Cut::Repeat);
+        let (first, second) = live[at..at + 2 * len].split_at(len);
+        // "on- on the first" and "in the- in the morning": the copy the
+        // speaker finished is the one that stays.
+        let broken = |copy: &[usize], other: &[usize]| {
+            copy.iter()
+                .zip(other)
+                .any(|(&a, &b)| broken_off(&tokens[a].text) && !broken_off(&tokens[b].text))
+        };
+        let (first_broken, second_broken) = (broken(first, second), broken(second, first));
+        if first_broken && !second_broken {
+            let opens = at == 0 || ends_sentence(&tokens[live[at - 1]].text);
+            let from = tokens[first[0]].text.clone();
+            hand_on(&from, &mut tokens[second[0]].text, opens);
+            for &gone in first {
+                tokens[gone].cut = Some(Cut::Repeat);
+            }
+        } else {
+            for &gone in second {
+                tokens[gone].cut = Some(Cut::Repeat);
+            }
+            // What follows the stutter follows the second copy, so its
+            // punctuation is the one that stays: "I, I think" is "I think".
+            // Not the hyphen of a second copy that was broken off.
+            if first_broken || !second_broken {
+                let (kept, gone) = (first[len - 1], second[len - 1]);
+                let tail = tail_of(&tokens[gone].text).to_string();
+                let body = tokens[kept].text.len() - tail_of(&tokens[kept].text).len();
+                tokens[kept].text.truncate(body);
+                tokens[kept].text.push_str(&tail);
+            }
         }
-        // What follows the stutter follows the second copy, so its
-        // punctuation is the one that stays: "I, I think" is "I think".
-        let (kept, gone) = (live[at + len - 1], live[at + 2 * len - 1]);
-        let tail = tail_of(&tokens[gone].text).to_string();
-        let body = tokens[kept].text.len() - tail_of(&tokens[kept].text).len();
-        tokens[kept].text.truncate(body);
-        tokens[kept].text.push_str(&tail);
         // The cut may have brought an earlier stutter together: "a b b a b".
         (live, spans) = standing(tokens, vocabulary);
         at = at.saturating_sub(2 * MAX_REPEAT);
@@ -912,7 +952,9 @@ fn cut_repeats(tokens: &mut [Token], vocabulary: &[String]) {
 /// Collapse a word, or a phrase of up to four words, said twice in a row.
 ///
 /// The first copy stays, with the punctuation of the second, since what
-/// follows the stutter follows the second copy: "the the," is "the,".
+/// follows the stutter follows the second copy: "the the," is "the,". Where
+/// the first copy was broken off, the second stays: "on- on the first" is
+/// "on the first".
 ///
 /// Kept as said: the words in [`LEGITIMATE_DOUBLES`], numbers ("twenty twenty
 /// one"), a letter said twice, and a word that ends one sentence and starts
@@ -1634,6 +1676,55 @@ mod tests {
         assert_eq!(dedupe_words("it it. Next", &[]), "it. Next");
     }
 
+    /// A copy that was broken off goes, and the one the speaker finished
+    /// stays, with the capital and the quotation mark the first one had.
+    #[test]
+    fn the_copy_that_was_broken_off_goes() {
+        for (text, want) in [
+            (
+                "So yeah, on- on the first question",
+                "So yeah, on the first question",
+            ),
+            ("I- I of course", "I of course"),
+            ("the- the- the same", "the same"),
+            ("in the- in the morning", "in the morning"),
+            ("in- the in the morning", "in the morning"),
+            ("The- the same. We- we go", "The same. We go"),
+            ("on the The- the same", "on the same"),
+            ("he said \"on- on the first\"", "he said \"on the first\""),
+            ("the\u{2014} the same", "the same"),
+            ("on on- the first", "on the first"),
+            // A hyphen inside a word is the word's own.
+            ("a well-known well-known fact", "a well-known fact"),
+            ("a well-known- well-known fact", "a well-known fact"),
+        ] {
+            assert_eq!(dedupe_words(text, &[]), want, "from: {text}");
+        }
+    }
+
+    /// The same copy goes in what a caller that maps the cuts onto its own
+    /// text is told.
+    #[test]
+    fn the_broken_off_copy_is_the_one_marked() {
+        let rules = Rules::default();
+        let (cut, kept) = (Some(Cut::Repeat), None);
+        assert_eq!(cuts("on- on the", &rules, &[]), [cut, kept, kept]);
+        assert_eq!(
+            cuts("the- the- the same", &rules, &[]),
+            [cut, cut, kept, kept]
+        );
+        assert_eq!(cuts("on on the", &rules, &[]), [kept, cut, kept]);
+    }
+
+    /// A dash that stands between two equal words is punctuation, and both
+    /// words stay.
+    #[test]
+    fn a_dash_between_two_equal_words_keeps_both() {
+        for text in ["yes - yes", "it works - works well"] {
+            assert_eq!(dedupe_words(text, &[]), text, "rewrote: {text}");
+        }
+    }
+
     #[test]
     fn a_stuttered_phrase_collapses() {
         for (text, want) in [
@@ -1920,6 +2011,7 @@ mod tests {
 
     /// Made-up dictation with everything the token rules look for in it.
     const SPEECH: &[&str] = &[
+        "So yeah, on- on the first question, the- the- the same, in the- in the morning",
         "um so, i i think that, you know, we should  ship it , today .",
         "Okay, so, basically, I mean, it works. You know, mostly.",
         "So, um, you know, I, I think I think it's, like, fine, you know.",
