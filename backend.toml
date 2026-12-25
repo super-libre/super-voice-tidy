@@ -45,7 +45,7 @@
 [[options]]
     name = "remove_fillers"
     label = "Remove filler sounds"
-    description = "Drop vocalized fillers: um, uh, erm, hmm, mm-hmm, ugh and similar. Only sounds are removed. Sounds that say something, such as \"oh\" and \"huh\", stay, and so do \"25 mm\" and acronyms such as \"ER\"."
+    description = "Drop vocalized fillers: um, uh, erm, hmm, mm-hmm and similar. Only sounds are removed. Sounds that say something, such as \"oh\", \"huh\" and \"ugh\", stay, and so do \"25 mm\" and acronyms such as \"ER\"."
     type = "bool"
     default = true
 

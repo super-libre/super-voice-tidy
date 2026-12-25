@@ -66,28 +66,29 @@ impl Default for Rules {
 /// Vocalized fillers, matched case-insensitively against a token's letters.
 ///
 /// Only sounds a speaker makes while looking for the next word, or instead of
-/// one: hesitations ("um", "er"), a hum of agreement ("mhm", "mm-hmm",
-/// "uh-huh", whose hyphen [`core_word`] drops) and a groan ("ugh"). Taking one
-/// out never changes what the words around it say.
+/// one: hesitations ("um", "er") and a hum of agreement ("mhm", "mm-hmm",
+/// "uh-huh", whose hyphen [`core_word`] drops). Taking one out never changes
+/// what the words around it say.
 ///
 /// Words are not here. "like", "so" and "you know" are fillers in speech and
 /// words in sentences, and a list cannot tell which one the speaker meant;
 /// [`remove_filler_words`] removes them only where a pause sets them off.
 pub const FILLERS: &[&str] = &[
     "um", "umm", "ummm", "uh", "uhh", "uhhh", "uhm", "erm", "er", "ah", "ahh", "eh", "ehh", "hmm",
-    "hmmm", "hm", "mhm", "mhmm", "mmhm", "mmhmm", "uhhuh", "mm", "mmm", "ugh", "ughh", "argh",
+    "hmmm", "hm", "mhm", "mhmm", "mmhm", "mmhmm", "uhhuh", "mm", "mmm",
 ];
 
 /// Sounds that are deliberately not in [`FILLERS`], so they stay.
 ///
-/// Each says something: surprise, a laugh, a question. "oh" also belongs to
-/// the words after it: in meetings and earnings calls, taking it out broke
-/// "oh no", "oh well", "oh my" or "oh dear" at 13 of the 57 places a speech
-/// recognizer wrote it. They are listed so that nobody adds one to the fillers
-/// without evidence, and so that a tool that scores transcripts can treat
-/// them as optional.
+/// Each says something: surprise, a laugh, a question, a groan ("Ugh,
+/// Mondays."). "oh" also belongs to the words after it: in meetings and
+/// earnings calls, taking it out broke "oh no", "oh well", "oh my" or "oh
+/// dear" at 13 of the 57 places a speech recognizer wrote it. They are listed
+/// so that nobody adds one to the fillers without evidence, and so that a tool
+/// that scores transcripts can treat them as optional.
 pub const KEPT_SOUNDS: &[&str] = &[
-    "oh", "ohh", "ooh", "aha", "huh", "ha", "haha", "hahaha", "heh", "hehe", "aw", "aww",
+    "oh", "ohh", "ooh", "aha", "huh", "ha", "haha", "hahaha", "heh", "hehe", "aw", "aww", "ugh",
+    "ughh", "argh",
 ];
 
 /// Fillers that are also units, which stay after a number: "25 mm", "100 Ah".
@@ -1437,8 +1438,22 @@ mod tests {
             "oh well, next time",
             "four oh one",
             "wow, it works",
+            "Ugh, Mondays.",
+            "Argh, it broke again",
         ] {
             assert_eq!(remove_fillers(text, &[]), text, "rewrote: {text}");
+        }
+    }
+
+    /// A groan is meant, so it stays with every rule at its default, while the
+    /// sounds around it go.
+    #[test]
+    fn a_groan_stays_and_a_hum_goes() {
+        let tidy = |text: &str| clean(text, &Rules::default(), &[]);
+        assert_eq!(tidy("Ugh, Mondays."), "Ugh, Mondays.");
+        assert_eq!(tidy("um, ugh, uh, Mondays"), "Ugh, Mondays");
+        for sound in ["um", "uh-huh", "mm-hmm"] {
+            assert_eq!(tidy(&format!("{sound}, Mondays.")), "Mondays.");
         }
     }
 
