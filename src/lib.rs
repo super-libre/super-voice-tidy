@@ -96,6 +96,7 @@ pub fn lists_json() -> String {
         "units_after_a_number": clean::UNITS,
         "doubles": clean::LEGITIMATE_DOUBLES,
         "number_words": clean::NUMBER_WORDS,
+        "spoken_signs": clean::SPOKEN_SIGNS,
         "filler_words": phrases,
     });
     let mut text = serde_json::to_string_pretty(&lists).unwrap_or_default();

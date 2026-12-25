@@ -59,7 +59,7 @@
 [[options]]
     name = "dedupe_words"
     label = "Collapse stutters"
-    description = "Collapse a word or short phrase said twice in a row (\"the the\" becomes \"the\", \"I think I think\" becomes \"I think\"). Numbers and words that legitimately double, such as \"had had\" and \"very, very\", are exempt."
+    description = "Collapse a word or short phrase said twice in a row (\"the the\" becomes \"the\", \"I think I think\" becomes \"I think\"). Numbers, signs and commands you say by name (\"dash dash\", \"new line new line\") and words that legitimately double, such as \"had had\" and \"very, very\", are exempt."
     type = "bool"
     default = true
 

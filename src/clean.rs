@@ -148,6 +148,97 @@ pub const NUMBER_WORDS: &[&str] = &[
     "trillion",
 ];
 
+/// Signs and layout commands a speaker says by name.
+///
+/// One said twice is two of them: "dash dash verbose" is a command line's
+/// `--verbose`, "dot dot slash" a parent folder, "C plus plus" a language,
+/// and "new line new line" an empty line. So [`dedupe_words`] leaves a double
+/// that is made of these alone. A real stutter, "the dash, dash", then stays
+/// too, which costs the reader less than a command that no longer runs.
+pub const SPOKEN_SIGNS: &[&str] = &[
+    "dash",
+    "em dash",
+    "en dash",
+    "hyphen",
+    "minus",
+    "minus sign",
+    "dot",
+    "period",
+    "full stop",
+    "comma",
+    "colon",
+    "semicolon",
+    "semi colon",
+    "question mark",
+    "exclamation mark",
+    "exclamation point",
+    "slash",
+    "forward slash",
+    "backslash",
+    "back slash",
+    "star",
+    "asterisk",
+    "hash",
+    "hash sign",
+    "hashtag",
+    "pound",
+    "pound sign",
+    "equals",
+    "equals sign",
+    "equal sign",
+    "plus",
+    "plus sign",
+    "ampersand",
+    "at sign",
+    "dollar sign",
+    "percent sign",
+    "less than",
+    "greater than",
+    "pipe",
+    "vertical bar",
+    "tilde",
+    "caret",
+    "underscore",
+    "quote",
+    "single quote",
+    "double quote",
+    "open quote",
+    "close quote",
+    "quotation mark",
+    "apostrophe",
+    "backtick",
+    "back tick",
+    "bracket",
+    "open bracket",
+    "close bracket",
+    "left bracket",
+    "right bracket",
+    "brace",
+    "open brace",
+    "close brace",
+    "left brace",
+    "right brace",
+    "paren",
+    "open paren",
+    "close paren",
+    "left paren",
+    "right paren",
+    "parenthesis",
+    "open parenthesis",
+    "close parenthesis",
+    "space",
+    "tab",
+    "enter",
+    "new line",
+    "newline",
+    "next line",
+    "line break",
+    "blank line",
+    "empty line",
+    "new paragraph",
+    "next paragraph",
+];
+
 /// The longest phrase [`dedupe_words`] collapses when it is said twice.
 const MAX_REPEAT: usize = 4;
 
@@ -834,6 +925,16 @@ pub fn remove_fillers(text: &str, vocabulary: &[String]) -> String {
 
 // ── stutters ────────────────────────────────────────────────────────────────
 
+/// Whether `words` are nothing but [`SPOKEN_SIGNS`], one after the other:
+/// "dash", "new line", "dot dot slash".
+fn only_signs(words: &[&str]) -> bool {
+    words.is_empty()
+        || SPOKEN_SIGNS.iter().any(|sign| {
+            let mut rest = words.iter();
+            sign.split(' ').all(|part| rest.next() == Some(&part)) && only_signs(rest.as_slice())
+        })
+}
+
 /// Whether the `len` tokens at `at` in `live` are said again right after, as
 /// a stutter and not on purpose.
 fn stutters(
@@ -867,6 +968,10 @@ fn stutters(
     {
         // One word four times over is the word's own affair ("no, no, no,
         // no"), and "one two one two" is a count.
+        return false;
+    }
+    // "dash dash" is "--", and "new line new line" an empty line.
+    if only_signs(&first.iter().map(core).collect::<Vec<_>>()) {
         return false;
     }
     // "What am I? I don't know." is two sentences.
@@ -957,8 +1062,9 @@ fn cut_repeats(tokens: &mut [Token], vocabulary: &[String]) {
 /// "on the first".
 ///
 /// Kept as said: the words in [`LEGITIMATE_DOUBLES`], numbers ("twenty twenty
-/// one"), a letter said twice, and a word that ends one sentence and starts
-/// the next ("What am I? I don't know.").
+/// one"), a letter said twice, the signs and commands in [`SPOKEN_SIGNS`]
+/// ("dash dash", "new line new line"), and a word that ends one sentence and
+/// starts the next ("What am I? I don't know.").
 ///
 /// A double inside one of the user's `vocabulary` terms is said on purpose,
 /// "Bora Bora", and stays. A term does not protect its own stutter: with
@@ -1196,9 +1302,9 @@ fn match_term(
 #[cfg(test)]
 mod tests {
     use super::{
-        Cut, FILLERS, KEPT_SOUNDS, Rules, clean, collapse_whitespace, core_word, cuts,
-        dedupe_words, fix_punctuation, normalize_unicode, remove_filler_words, remove_fillers,
-        respell_vocabulary, sentence_case,
+        Cut, FILLERS, KEPT_SOUNDS, Rules, SPOKEN_SIGNS, clean, collapse_whitespace, core_word,
+        cuts, dedupe_words, fix_punctuation, normalize_unicode, remove_filler_words,
+        remove_fillers, respell_vocabulary, sentence_case,
     };
 
     fn vocabulary(terms: &[&str]) -> Vec<String> {
@@ -1740,6 +1846,55 @@ mod tests {
             ("we can can we can do it", "we can do it"),
         ] {
             assert_eq!(dedupe_words(text, &[]), want, "from: {text}");
+        }
+    }
+
+    /// A sign said twice is two signs, and a command said twice is meant
+    /// twice.
+    #[test]
+    fn doubled_signs_and_commands_survive() {
+        for text in [
+            "run it with dash dash verbose",
+            "new line new line",
+            "a new line, new line and then the rest",
+            "New paragraph. New paragraph.",
+            "if x equals equals y",
+            "cd dot dot slash",
+            "cd dot dot slash dot dot slash src",
+            "written in C plus plus",
+            "std colon colon fmt",
+            "forward slash forward slash a comment",
+            "back slash back slash server",
+            "less than less than",
+            "tab tab enter enter",
+            // A real stutter that stays, as the safer mistake.
+            "the dash, dash goes first",
+        ] {
+            assert_eq!(dedupe_words(text, &[]), text, "rewrote: {text}");
+        }
+    }
+
+    /// Only a double made of signs alone is kept: with another word in it, it
+    /// is a repeat like any other.
+    #[test]
+    fn a_repeat_with_a_sign_in_it_collapses() {
+        for (text, want) in [
+            ("the dash the dash goes first", "the dash goes first"),
+            ("a new line a new line here", "a new line here"),
+            ("the new the new line", "the new line"),
+            ("dash dash the the file", "dash dash the file"),
+            ("in the in the morning", "in the morning"),
+        ] {
+            assert_eq!(dedupe_words(text, &[]), want, "from: {text}");
+        }
+    }
+
+    /// Every sign is spelled as the rule sees it, or it would never match.
+    #[test]
+    fn every_listed_sign_survives_a_double() {
+        for sign in SPOKEN_SIGNS {
+            let text = format!("{sign} {sign}");
+            assert_eq!(dedupe_words(&text, &[]), text);
         }
     }
 
