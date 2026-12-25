@@ -57,27 +57,43 @@ fmt-check:
 test *args:
     cargo test --locked {{ args }}
 
+# Clean text on the command line with the same rules, natively: one text per
+# line on standard input, one cleaned line out for each. `just tidy --help`
+# lists the arguments. The program is an example and not a binary target, so
+# that the component build stays one artifact.
+[doc("Clean text from standard input. Usage: just tidy [--help] < file")]
+tidy *args:
+    cargo run --quiet --release --locked --example tidy -- {{ args }}
+
+# Rewrite fillers.json from the lists in src/clean.rs. Other tools read the
+# file instead of copying the lists; a unit test fails when it is out of date,
+# which a version bump also makes it.
+[doc("Rewrite fillers.json from the lists in src/clean.rs")]
+lists:
+    cargo run --quiet --locked --example tidy -- --lists > fillers.json
+
 # Measure code coverage (requires cargo-llvm-cov). The component runs in
 # wasmtime (wasm32) and isn't host-instrumentable, so this covers the rules in
 # src/ as the host build sees them — which is all of them, since the rules are
 # pure and only the wasi handler is cfg'd out. --remap-path-prefix keeps report
-# paths relative (src/clean.rs, not the absolute build path).
+# paths relative (src/clean.rs, not the absolute build path). examples/ is the
+# few lines around src/cli.rs that no test runs.
 # Usage: just coverage [--html]
 [doc("Measure code coverage. Usage: just coverage [--html]")]
 coverage *args:
-    cargo llvm-cov --locked --remap-path-prefix --ignore-filename-regex 'tests/' {{ args }}
+    cargo llvm-cov --locked --remap-path-prefix --ignore-filename-regex 'tests/|examples/' {{ args }}
 
 # Coverage for CI: write lcov.info and print a summary.
 coverage-lcov:
-    cargo llvm-cov --locked --remap-path-prefix --ignore-filename-regex 'tests/' --lcov --output-path lcov.info
-    cargo llvm-cov report --summary-only --ignore-filename-regex 'tests/'
+    cargo llvm-cov --locked --remap-path-prefix --ignore-filename-regex 'tests/|examples/' --lcov --output-path lcov.info
+    cargo llvm-cov report --summary-only --ignore-filename-regex 'tests/|examples/'
 
 # Render the browsable HTML report to target/llvm-cov/html/, which the Pages
 # job uploads verbatim. cargo-llvm-cov's index is a single flat file list;
 # per-file pages show line-level coverage.
 [doc("Render the browsable HTML report to target/llvm-cov/html/")]
 coverage-html *args:
-    cargo llvm-cov --locked --remap-path-prefix --ignore-filename-regex 'tests/' --html {{ args }}
+    cargo llvm-cov --locked --remap-path-prefix --ignore-filename-regex 'tests/|examples/' --html {{ args }}
 
 # Drop a shields.io "endpoint" JSON beside the rendered HTML so the README badge
 # reads the latest line-% straight from Pages — no Gist or PAT. `report` reuses
@@ -86,7 +102,7 @@ coverage-html *args:
 coverage-badge:
     #!/usr/bin/env bash
     set -euo pipefail
-    pct=$(cargo llvm-cov report --json --summary-only --ignore-filename-regex 'tests/' \
+    pct=$(cargo llvm-cov report --json --summary-only --ignore-filename-regex 'tests/|examples/' \
       | jq -r '.data[0].totals.lines.percent')
     if   awk "BEGIN{exit !($pct>=90)}"; then color=brightgreen
     elif awk "BEGIN{exit !($pct>=75)}"; then color=green

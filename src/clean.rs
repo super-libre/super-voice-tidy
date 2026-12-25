@@ -8,6 +8,10 @@
 //!
 //! Nothing here is a model. Every rule is a rule you can read, and the whole
 //! module compiles for the host, so all of it is unit-tested natively.
+//!
+//! The lists the rules go by are public, and `fillers.json` at the root of the
+//! repository is written from them, so another tool can read the same lists
+//! instead of keeping a copy that drifts.
 
 use std::ops::Range;
 
@@ -23,7 +27,9 @@ pub struct Rules {
     pub normalize_unicode: bool,
     /// Drop vocalized fillers ("um", "uh", …).
     pub remove_fillers: bool,
-    /// Collapse an immediately repeated word ("the the" → "the").
+    /// Drop filler words where a pause sets them off ("you know,", "I mean,").
+    pub remove_filler_words: bool,
+    /// Collapse a word or short phrase said twice in a row ("the the" → "the").
     pub dedupe_words: bool,
     /// Repair spacing around punctuation.
     pub fix_punctuation: bool,
@@ -36,13 +42,18 @@ pub struct Rules {
 }
 
 impl Default for Rules {
-    /// Everything on. A post-processor the user has deliberately enabled is
-    /// asked to clean up; each rule is individually switchable for the cases
-    /// where one of them is unwelcome.
+    /// Everything on but the filler words. A post-processor the user has
+    /// deliberately enabled is asked to clean up; each rule is individually
+    /// switchable for the cases where one of them is unwelcome.
+    ///
+    /// The filler words are off because they are the one rule that removes
+    /// words: "you know" and "I mean" are things people also write on purpose,
+    /// so that rule is for the user to ask for.
     fn default() -> Self {
         Self {
             normalize_unicode: true,
             remove_fillers: true,
+            remove_filler_words: false,
             dedupe_words: true,
             fix_punctuation: true,
             collapse_whitespace: true,
@@ -54,21 +65,91 @@ impl Default for Rules {
 
 /// Vocalized fillers, matched case-insensitively against a token's letters.
 ///
-/// Deliberately only sounds, never words that carry meaning. "like", "so", and
-/// "you know" are fillers in speech and words in sentences, and no rule here can
-/// tell which one the speaker meant — removing them would silently rewrite what
-/// the user said.
-const FILLERS: &[&str] = &[
-    "um", "umm", "ummm", "uh", "uhh", "uhhh", "uhm", "erm", "er", "ah", "ahh", "eh", "hmm", "hm",
-    "mhm", "mm", "mmm",
+/// Only sounds a speaker makes while looking for the next word, or instead of
+/// one: hesitations ("um", "er"), a hum of agreement ("mhm", "mm-hmm",
+/// "uh-huh", whose hyphen [`core_word`] drops) and a groan ("ugh"). Taking one
+/// out never changes what the words around it say.
+///
+/// Words are not here. "like", "so" and "you know" are fillers in speech and
+/// words in sentences, and a list cannot tell which one the speaker meant;
+/// [`remove_filler_words`] removes them only where a pause sets them off.
+pub const FILLERS: &[&str] = &[
+    "um", "umm", "ummm", "uh", "uhh", "uhhh", "uhm", "erm", "er", "ah", "ahh", "eh", "ehh", "hmm",
+    "hmmm", "hm", "mhm", "mhmm", "mmhm", "mmhmm", "uhhuh", "mm", "mmm", "ugh", "ughh", "argh",
 ];
+
+/// Sounds that are deliberately not in [`FILLERS`], so they stay.
+///
+/// Each says something: surprise, a laugh, a question. "oh" also belongs to
+/// the words after it: in meetings and earnings calls, taking it out broke
+/// "oh no", "oh well", "oh my" or "oh dear" at 13 of the 57 places a speech
+/// recognizer wrote it. They are listed so that nobody adds one to the fillers
+/// without evidence, and so that a tool that scores transcripts can treat
+/// them as optional.
+pub const KEPT_SOUNDS: &[&str] = &[
+    "oh", "ohh", "ooh", "aha", "huh", "ha", "haha", "hahaha", "heh", "hehe", "aw", "aww",
+];
+
+/// Fillers that are also units, which stay after a number: "25 mm", "100 Ah".
+pub const UNITS: &[&str] = &["mm", "ah"];
 
 /// Words that legitimately double in English, exempted from [`dedupe_words`].
 ///
-/// "I had had enough" and "the thing that that broke" are grammatical. Dictation
-/// stutter is far more common than either, so the rule stays on by default and
-/// carries this exception list rather than being off by default.
-const LEGITIMATE_DOUBLES: &[&str] = &["had", "that", "is", "was", "no"];
+/// "I had had enough" and "the thing that that broke" are grammatical, and
+/// "very, very good", "no, no" and "yeah, yeah" are said twice on purpose.
+/// Dictation stutter is far more common than any of them, so the rule stays
+/// on by default and carries this exception list rather than being off by
+/// default.
+///
+/// "is" and "was" are not here: all 32 places where a recognizer wrote "is is"
+/// or "was was" in meetings and earnings calls were stutters.
+pub const LEGITIMATE_DOUBLES: &[&str] = &[
+    "had", "that", "no", "very", "really", "much", "many", "more", "far", "long", "way", "too",
+    "yes", "yeah", "bye", "blah", "ha",
+];
+
+/// Number words. A number said twice is two numbers: "twenty twenty one" is a
+/// year and "one one two" a phone number, so [`dedupe_words`] leaves them, as
+/// it leaves any token with a figure in it. "oh" is here as the digit.
+pub const NUMBER_WORDS: &[&str] = &[
+    "zero",
+    "oh",
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "ten",
+    "eleven",
+    "twelve",
+    "thirteen",
+    "fourteen",
+    "fifteen",
+    "sixteen",
+    "seventeen",
+    "eighteen",
+    "nineteen",
+    "twenty",
+    "thirty",
+    "forty",
+    "fifty",
+    "sixty",
+    "seventy",
+    "eighty",
+    "ninety",
+    "hundred",
+    "thousand",
+    "million",
+    "billion",
+    "trillion",
+];
+
+/// The longest phrase [`dedupe_words`] collapses when it is said twice.
+const MAX_REPEAT: usize = 4;
 
 /// Run the enabled rules over `text`, in the order they have to run in.
 ///
@@ -82,17 +163,23 @@ const LEGITIMATE_DOUBLES: &[&str] = &["had", "that", "is", "was", "no"];
 /// whitespace collapse after that, to absorb what the earlier rules left;
 /// casing after that, so it sees final sentence boundaries; and the user's
 /// spellings last, so "iPhone" survives starting a sentence.
+///
+/// The token rules have an order of their own: filler words first, while the
+/// commas around them are still where the engine put them; filler sounds
+/// next; stutters last, since removing "you know" from "I, you know, I think"
+/// is what brings the two halves of a stutter together.
 #[must_use]
 pub fn clean(text: &str, rules: &Rules, vocabulary: &[String]) -> String {
     let mut out = text.to_string();
     if rules.normalize_unicode {
         out = normalize_unicode(&out);
     }
-    if rules.remove_fillers {
-        out = remove_fillers(&out, vocabulary);
-    }
-    if rules.dedupe_words {
-        out = dedupe_words(&out, vocabulary);
+    if rules.remove_filler_words || rules.remove_fillers || rules.dedupe_words {
+        // With spacing repair on, a mark that stands alone ("you know , today")
+        // is read with the word before it, where that rule will put it anyway.
+        let mut tokens = tokenize(&out, rules.fix_punctuation);
+        cut(&mut tokens, *rules, vocabulary);
+        out = join(&tokens);
     }
     if rules.fix_punctuation {
         out = fix_punctuation(&out);
@@ -107,6 +194,56 @@ pub fn clean(text: &str, rules: &Rules, vocabulary: &[String]) -> String {
         out = respell_vocabulary(&out, vocabulary);
     }
     out
+}
+
+/// What a token rule took out of a text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cut {
+    /// A vocalized filler, by [`remove_fillers`].
+    Sound,
+    /// A filler word, by [`remove_filler_words`].
+    Word,
+    /// The second copy of a word or phrase said twice, by [`dedupe_words`].
+    Repeat,
+}
+
+/// What the enabled token rules take out of `text`: one entry per
+/// whitespace-separated token, `None` where the token stays.
+///
+/// For a caller that needs the places and not the cleaned text, such as a
+/// tool that lines a transcript up with something else. The text is read as
+/// it is given: nothing is folded or repaired first.
+#[must_use]
+pub fn cuts(text: &str, rules: &Rules, vocabulary: &[String]) -> Vec<Option<Cut>> {
+    let mut tokens = tokenize(text, false);
+    cut(&mut tokens, *rules, vocabulary);
+    tokens.iter().map(|token| token.cut).collect()
+}
+
+/// Run the enabled token rules over `tokens`, in their order, until none of
+/// them finds anything more.
+///
+/// One rule's cut can be another's chance: in "fine, like, good, um." the
+/// filler sound takes its full stop back to "good", and "like" no longer
+/// stands before a list. Going round again is what makes cleaning a text
+/// twice the same as cleaning it once.
+fn cut(tokens: &mut [Token], rules: Rules, vocabulary: &[String]) {
+    let cut_so_far = |tokens: &[Token]| tokens.iter().filter(|token| token.cut.is_some()).count();
+    loop {
+        let before = cut_so_far(tokens);
+        if rules.remove_filler_words {
+            cut_filler_words(tokens, vocabulary, rules.remove_fillers);
+        }
+        if rules.remove_fillers {
+            cut_sounds(tokens, vocabulary);
+        }
+        if rules.dedupe_words {
+            cut_repeats(tokens, vocabulary);
+        }
+        if cut_so_far(tokens) == before {
+            break;
+        }
+    }
 }
 
 /// Fold the Unicode punctuation dictation engines emit down to ASCII, and drop
@@ -154,12 +291,58 @@ fn core_word(token: &str) -> String {
         .collect()
 }
 
-/// Where the user's vocabulary terms occur among `tokens`, as token ranges.
+/// One whitespace-separated piece of the text, as the token rules see it.
+struct Token {
+    /// The piece as written, punctuation and all. A rule may move a mark
+    /// onto it from a neighbour it cuts.
+    text: String,
+    /// Its letters, by [`core_word`].
+    core: String,
+    /// Which rule took it out, if one did.
+    cut: Option<Cut>,
+}
+
+/// Split `text` into tokens. With `attach`, a mark that stands alone ("you
+/// know , today") joins the word before it, the way [`fix_punctuation`] would
+/// write it, so the rules see the pause.
+fn tokenize(text: &str, attach: bool) -> Vec<Token> {
+    let mut tokens: Vec<Token> = Vec::new();
+    for piece in text.split_whitespace() {
+        if attach
+            && piece
+                .chars()
+                .all(|c| matches!(c, ',' | ';' | ':' | '.' | '!' | '?'))
+            && let Some(last) = tokens.last_mut()
+        {
+            last.text.push_str(piece);
+            continue;
+        }
+        tokens.push(Token {
+            text: piece.to_string(),
+            core: core_word(piece),
+            cut: None,
+        });
+    }
+    tokens
+}
+
+/// The tokens no rule has cut, joined by single spaces.
+fn join(tokens: &[Token]) -> String {
+    let mut out = String::new();
+    for token in tokens.iter().filter(|token| token.cut.is_none()) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&token.text);
+    }
+    out
+}
+
+/// Where the user's vocabulary terms occur among `cores`, as ranges.
 ///
 /// Words are compared the way the token rules see them, through [`core_word`],
 /// so neither case nor the punctuation stuck to a token hides a term.
-fn term_spans(tokens: &[&str], vocabulary: &[String]) -> Vec<Range<usize>> {
-    let cores: Vec<String> = tokens.iter().map(|token| core_word(token)).collect();
+fn term_spans(cores: &[&str], vocabulary: &[String]) -> Vec<Range<usize>> {
     let mut spans = Vec::new();
     for term in vocabulary {
         let words: Vec<String> = term.split_whitespace().map(core_word).collect();
@@ -169,7 +352,7 @@ fn term_spans(tokens: &[&str], vocabulary: &[String]) -> Vec<Range<usize>> {
             continue;
         }
         for (start, window) in cores.windows(words.len()).enumerate() {
-            if window == words.as_slice() {
+            if window.iter().copied().eq(words.iter().map(String::as_str)) {
                 spans.push(start..start + words.len());
             }
         }
@@ -177,9 +360,460 @@ fn term_spans(tokens: &[&str], vocabulary: &[String]) -> Vec<Range<usize>> {
     spans
 }
 
-/// The sentence-ending punctuation a token carries, if any.
-fn terminal_punctuation(token: &str) -> Option<char> {
-    token.chars().rev().find(|c| matches!(c, '.' | '!' | '?'))
+/// The tokens still standing, as indexes into `tokens`, and where the user's
+/// terms lie among them, as ranges of positions in that list.
+fn standing(tokens: &[Token], vocabulary: &[String]) -> (Vec<usize>, Vec<Range<usize>>) {
+    let live: Vec<usize> = (0..tokens.len())
+        .filter(|&at| tokens[at].cut.is_none())
+        .collect();
+    let cores: Vec<&str> = live.iter().map(|&at| tokens[at].core.as_str()).collect();
+    let spans = term_spans(&cores, vocabulary);
+    (live, spans)
+}
+
+/// What a speaker does between two words, as far as the text shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Break {
+    /// Nothing: the words run on.
+    None,
+    /// A comma, semicolon, colon, dash or ellipsis.
+    Pause,
+    /// A full stop or exclamation mark.
+    Stop,
+    /// A question mark.
+    Question,
+    /// The start or the end of the text.
+    Edge,
+}
+
+/// The punctuation a token carries after its last letter or figure.
+fn tail_of(token: &str) -> &str {
+    let end = token
+        .char_indices()
+        .rev()
+        .find(|(_, c)| c.is_alphanumeric())
+        .map_or(0, |(at, c)| at + c.len_utf8());
+    &token[end..]
+}
+
+/// The break after a token. An ellipsis is a pause the speaker made, not the
+/// end of a sentence.
+fn break_after(token: &str) -> Break {
+    let tail = tail_of(token);
+    if tail.contains("...") || tail.contains('\u{2026}') {
+        Break::Pause
+    } else if tail.contains('?') {
+        Break::Question
+    } else if tail.contains(['.', '!']) {
+        Break::Stop
+    } else if tail.contains([',', ';', ':', '-', '\u{2013}', '\u{2014}']) {
+        Break::Pause
+    } else {
+        Break::None
+    }
+}
+
+/// Whether a token ends its sentence.
+fn ends_sentence(token: &str) -> bool {
+    matches!(break_after(token), Break::Stop | Break::Question)
+}
+
+/// Give a cut token's sentence-ending `mark` to the token before it, so that
+/// "that is all, um. Next" keeps the full stop that ended the sentence. The
+/// comma that led up to the cut token goes: "all,." is not a sentence end.
+fn hand_back(before: &mut String, mark: char) {
+    if ends_sentence(before) || before.ends_with(['.', '\u{2026}']) {
+        return;
+    }
+    drop_pause(before);
+    before.push(mark);
+}
+
+/// Take the pause mark off the end of a token that no longer leads up to
+/// anything.
+fn drop_pause(token: &mut String) {
+    let kept = token
+        .trim_end_matches([',', ';', ':', '-', '\u{2013}', '\u{2014}'])
+        .len();
+    if kept > 0 {
+        token.truncate(kept);
+    }
+}
+
+/// Whether a token's first letter or figure is a capital letter.
+fn starts_upper(token: &str) -> bool {
+    token
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .is_some_and(char::is_uppercase)
+}
+
+/// Capitalize a token that now starts a sentence. A token with a capital
+/// anywhere is left as written ("iPhone"), and so is one that starts with a
+/// figure.
+fn capitalize(token: &mut String) {
+    if token.chars().any(char::is_uppercase) {
+        return;
+    }
+    let Some((at, first)) = token.char_indices().find(|(_, c)| c.is_alphanumeric()) else {
+        return;
+    };
+    if first.is_lowercase() {
+        let upper: String = first.to_uppercase().collect();
+        token.replace_range(at..at + first.len_utf8(), &upper);
+    }
+}
+
+/// Whether a word is a number: a number word, or anything with a figure.
+fn is_number(core: &str) -> bool {
+    core.chars().any(|c| c.is_ascii_digit()) || NUMBER_WORDS.contains(&core)
+}
+
+// ── filler words ────────────────────────────────────────────────────────────
+
+/// Where a filler word has to stand to be taken for one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// A break before it and a break after it: "it's, you know, hard".
+    SetOff,
+    /// A break before it and a pause after it: "I mean, it's hard".
+    BeforePause,
+    /// As [`Place::BeforePause`], unless what follows reads as the next item
+    /// of a list: "like, comment, and subscribe".
+    BeforePauseNoList,
+    /// The first word of a sentence, with a pause after it.
+    OpensSentence,
+    /// The first word of the text, with a pause after it.
+    OpensText,
+    /// The first words of the text, pause or not.
+    OpensTextBare,
+}
+
+/// The filler words, each with the place it has to stand in.
+///
+/// Every one of them is also a real word or phrase ("I like it", "you know the
+/// answer", "so that"), so none is removed by its spelling alone. What tells
+/// the filler from the word is the pause around it, which the speech
+/// recognizer writes as a comma: a speaker who says "it's, you know, hard"
+/// pauses where one who says "you know the answer" does not.
+///
+/// Measured on 15,075 transcripts of meetings and earnings calls by three
+/// speech recognizers, against a language model's marks on what people typed
+/// for the same speech, and against a reading of 200 places. Left out, each
+/// for a measured reason: "so" without a pause after it (a consequence at 13
+/// of 35 places read), "well" and "okay" alone (they answer somebody), "kind
+/// of" and "sort of" (hedges that change what is claimed), "actually"
+/// (announces a correction), and "honestly" and "literally" (three places in
+/// all, too few to measure).
+pub const FILLER_WORDS: &[(&[&str], Place)] = &[
+    (&["you", "know"], Place::SetOff),
+    (&["i", "mean"], Place::BeforePause),
+    (&["like"], Place::BeforePauseNoList),
+    (&["basically"], Place::OpensSentence),
+    (&["okay", "so"], Place::OpensTextBare),
+    (&["ok", "so"], Place::OpensTextBare),
+    (&["so"], Place::OpensText),
+];
+
+/// Characters that mark a token as quoted or bracketed. What somebody else
+/// said stays as they said it.
+const QUOTE_MARKS: &[char] = &[
+    '"', '`', '(', ')', '[', ']', '{', '}', '\u{201C}', '\u{201D}', '\u{2018}', '\u{2019}',
+    '\u{00AB}', '\u{00BB}',
+];
+
+/// Whether a token carries a quotation mark or a bracket.
+fn quoted(token: &str) -> bool {
+    let bare = token.trim_end_matches([',', ';', ':', '.', '!', '?']);
+    token.contains(QUOTE_MARKS) || bare.starts_with('\'') || bare.ends_with('\'')
+}
+
+/// A token as the filler-word rule sees it.
+struct Seen<'a> {
+    core: &'a str,
+    after: Break,
+    /// A vocalized filler: looked through, since it is not a word.
+    sound: bool,
+    /// Part of one of the user's terms, or quoted: never part of a filler.
+    fixed: bool,
+}
+
+impl Seen<'_> {
+    fn is_word(&self) -> bool {
+        !self.core.is_empty() && !self.sound
+    }
+}
+
+/// One filler found: the tokens from `first` to `last`, and whether it opened
+/// a sentence.
+struct Found {
+    first: usize,
+    last: usize,
+    opens: bool,
+}
+
+/// The break before the token at `at`, looking through tokens already taken
+/// out and through filler sounds. Their punctuation counts: in "Um, so, I
+/// think", "so" opens the text.
+fn break_before(seen: &[Seen], gone: &[bool], at: usize) -> Break {
+    let mut best = Break::None;
+    for before in (0..at).rev() {
+        match seen[before].after {
+            Break::Stop | Break::Question => return Break::Stop,
+            Break::Pause => best = Break::Pause,
+            Break::None | Break::Edge => {}
+        }
+        if seen[before].is_word() && !gone[before] {
+            return best;
+        }
+    }
+    Break::Edge
+}
+
+/// Where the phrase `words` ends if it starts at `at`, said once or several
+/// times in a row ("you know, you know,"). A pause may part "okay, so"; no
+/// other phrase has a mark inside it.
+fn phrase_end(seen: &[Seen], at: usize, words: &[&str], place: Place) -> Option<usize> {
+    let mut last = None;
+    let mut start = at;
+    while let Some(tokens) = seen.get(start..start + words.len()) {
+        let inside = &tokens[..words.len() - 1];
+        let matches = tokens
+            .iter()
+            .zip(words)
+            .all(|(token, word)| token.core == *word && !token.fixed);
+        let parted = inside.iter().any(|token| match token.after {
+            Break::None => false,
+            Break::Pause => place != Place::OpensTextBare,
+            Break::Stop | Break::Question | Break::Edge => true,
+        });
+        if !matches || parted {
+            break;
+        }
+        let end = start + words.len() - 1;
+        last = Some(end);
+        if matches!(seen[end].after, Break::Stop | Break::Question) {
+            break;
+        }
+        start = end + 1;
+    }
+    last
+}
+
+/// Find the filler words among `seen`.
+///
+/// A text that would have no word left keeps them all: "You know." is an
+/// answer, not a filler.
+fn find_filler_words(seen: &[Seen]) -> Vec<Found> {
+    let mut gone = vec![false; seen.len()];
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at < seen.len() {
+        let hit = FILLER_WORDS.iter().find_map(|&(words, place)| {
+            let last = phrase_end(seen, at, words, place)?;
+            let left = break_before(seen, &gone, at);
+            let next = (last + 1..seen.len()).find(|&after| seen[after].is_word());
+            let right = match seen[last].after {
+                Break::None if next.is_none() => Break::Edge,
+                after => after,
+            };
+            let set_off = left != Break::None;
+            let opens = matches!(left, Break::Edge | Break::Stop);
+            let fits = match place {
+                Place::SetOff => {
+                    set_off && matches!(right, Break::Pause | Break::Stop | Break::Edge)
+                }
+                Place::BeforePause => set_off && right == Break::Pause,
+                Place::BeforePauseNoList => {
+                    let in_list = next.is_some_and(|after| {
+                        matches!(seen[after].core, "and" | "or")
+                            || after == last + 1 && seen[after].after == Break::Pause
+                    });
+                    set_off && right == Break::Pause && !in_list
+                }
+                Place::OpensSentence => opens && right == Break::Pause,
+                Place::OpensText => left == Break::Edge && right == Break::Pause && next.is_some(),
+                Place::OpensTextBare => {
+                    left == Break::Edge
+                        && matches!(right, Break::None | Break::Pause)
+                        && next.is_some()
+                }
+            };
+            fits.then_some(Found {
+                first: at,
+                last,
+                opens,
+            })
+        });
+        match hit {
+            Some(hit) => {
+                gone[hit.first..=hit.last].fill(true);
+                at = hit.last + 1;
+                found.push(hit);
+            }
+            None => at += 1,
+        }
+    }
+    let word_left = seen
+        .iter()
+        .zip(&gone)
+        .any(|(token, gone)| token.is_word() && !gone);
+    if !word_left {
+        found.clear();
+    }
+    found
+}
+
+/// Mark the filler words in `tokens` as cut, and mend what they leave.
+///
+/// `sounds_go` says that the filler sounds are removed next, so a capital
+/// handed on must skip them: "So, um, the plan" is to read "The plan".
+fn cut_filler_words(tokens: &mut [Token], vocabulary: &[String], sounds_go: bool) {
+    // Round again after every find: a filler that goes can leave the one
+    // before it standing where a filler stands.
+    loop {
+        let (live, spans) = standing(tokens, vocabulary);
+        let found = {
+            let seen: Vec<Seen> = live
+                .iter()
+                .enumerate()
+                .map(|(position, &at)| {
+                    let in_term = spans.iter().any(|span| span.contains(&position));
+                    let token = &tokens[at];
+                    Seen {
+                        core: &token.core,
+                        after: break_after(&token.text),
+                        sound: !in_term && FILLERS.contains(&token.core.as_str()),
+                        fixed: in_term || quoted(&token.text),
+                    }
+                })
+                .collect();
+            find_filler_words(&seen)
+        };
+        if found.is_empty() {
+            break;
+        }
+        for filler in &found {
+            for &at in &live[filler.first..=filler.last] {
+                tokens[at].cut = Some(Cut::Word);
+            }
+        }
+        for filler in found {
+            let (first, last) = (live[filler.first], live[filler.last]);
+            let before = (0..first).rev().find(|&at| tokens[at].cut.is_none());
+            let after = (last + 1..tokens.len()).find(|&at| tokens[at].cut.is_none());
+            let mark = tail_of(&tokens[last].text)
+                .chars()
+                .rev()
+                .find(|c| matches!(c, '.' | '!' | '?'));
+            if let Some(before) = before {
+                match (ends_sentence(&tokens[last].text), mark) {
+                    // "It's hard, you know." keeps its full stop.
+                    (true, Some(mark)) => hand_back(&mut tokens[before].text, mark),
+                    // "It's hard, you know" ends with nothing to lead up to.
+                    _ if after.is_none() => drop_pause(&mut tokens[before].text),
+                    _ => {}
+                }
+            }
+            // "So, the plan" leaves "The plan".
+            let next = (last + 1..tokens.len()).find(|&at| {
+                let token = &tokens[at];
+                let sound = sounds_go && FILLERS.contains(&token.core.as_str());
+                token.cut.is_none() && !token.core.is_empty() && !sound
+            });
+            if filler.opens
+                && starts_upper(&tokens[first].text)
+                && let Some(next) = next
+            {
+                capitalize(&mut tokens[next].text);
+            }
+        }
+    }
+}
+
+/// Drop filler words where a pause sets them off: "you know", "I mean",
+/// "like", "basically" opening a sentence, and "so" or "okay so" opening the
+/// text. See [`FILLER_WORDS`] for the place each one has to stand in.
+///
+/// Where the same words are real words they have no pause around them and
+/// stay: "I like it", "you know the answer", "so that we can ship". Without
+/// punctuation there is nothing to go by, so in a transcript that has none
+/// only "okay so" at the very start is removed.
+///
+/// A filler inside one of the user's `vocabulary` terms stays, and so does
+/// one inside quotation marks.
+#[must_use]
+pub fn remove_filler_words(text: &str, vocabulary: &[String]) -> String {
+    let mut tokens = tokenize(text, false);
+    cut_filler_words(&mut tokens, vocabulary, false);
+    join(&tokens)
+}
+
+// ── filler sounds ───────────────────────────────────────────────────────────
+
+/// Whether a token is written in capitals, as an acronym is.
+fn shouts(token: &str) -> bool {
+    let mut letters = token.chars().filter(|c| c.is_alphabetic());
+    let (Some(first), Some(second)) = (letters.next(), letters.next()) else {
+        return false;
+    };
+    first.is_uppercase() && second.is_uppercase() && letters.all(char::is_uppercase)
+}
+
+/// Mark the vocalized fillers in `tokens` as cut.
+fn cut_sounds(tokens: &mut [Token], vocabulary: &[String]) {
+    let (live, spans) = standing(tokens, vocabulary);
+    // In a transcript written all in capitals, capitals say nothing.
+    let mixed_case = tokens
+        .iter()
+        .any(|token| token.text.chars().any(char::is_lowercase));
+    for (position, &at) in live.iter().enumerate() {
+        if spans.iter().any(|span| span.contains(&position)) {
+            continue;
+        }
+        let before = position.checked_sub(1).map(|position| live[position]);
+        let core = tokens[at].core.as_str();
+        // "uh huh" is "uh-huh" in two tokens: the second goes with the first.
+        let second_half = core == "huh"
+            && before.is_some_and(|before| {
+                tokens[before].cut == Some(Cut::Sound)
+                    && tokens[before].core == "uh"
+                    && !ends_sentence(&tokens[before].text)
+            });
+        if !FILLERS.contains(&core) && !second_half {
+            continue;
+        }
+        // "25 mm" is a length and "100 Ah" a battery.
+        let unit = UNITS.contains(&core)
+            && before.is_some_and(|before| {
+                tokens[before].cut.is_none()
+                    && is_number(&tokens[before].core)
+                    && break_after(&tokens[before].text) == Break::None
+            });
+        // "ER" is a hospital ward and "HMM" a kind of model.
+        let acronym = mixed_case && shouts(&tokens[at].text);
+        if unit || acronym {
+            continue;
+        }
+        tokens[at].cut = Some(Cut::Sound);
+        let Some(before) = (0..at).rev().find(|&before| tokens[before].cut.is_none()) else {
+            continue;
+        };
+        let tail = tail_of(&tokens[at].text).to_string();
+        if tail.contains("...") || tail.contains('\u{2026}') {
+            // The pause the speaker made stays a pause.
+            if tail_of(&tokens[before].text).is_empty() {
+                let dots = if tail.contains('\u{2026}') {
+                    "\u{2026}"
+                } else {
+                    "..."
+                };
+                tokens[before].text.push_str(dots);
+            }
+        } else if let Some(mark) = tail.chars().rev().find(|c| matches!(c, '.' | '!' | '?')) {
+            hand_back(&mut tokens[before].text, mark);
+        }
+    }
 }
 
 /// Drop tokens that are nothing but a vocalized filler.
@@ -189,63 +823,109 @@ fn terminal_punctuation(token: &str) -> Option<char> {
 /// sentence.
 ///
 /// A token inside one of the user's `vocabulary` terms stays, filler or not:
-/// "Ah" in "Ah Puch" is a name the user said.
+/// "Ah" in "Ah Puch" is a name the user said. So does a unit after a number
+/// ("25 mm"), and a word in capitals where the rest is not ("the ER").
 #[must_use]
 pub fn remove_fillers(text: &str, vocabulary: &[String]) -> String {
-    let tokens: Vec<&str> = text.split_whitespace().collect();
-    let spans = term_spans(&tokens, vocabulary);
-    let mut out: Vec<String> = Vec::new();
-    for (i, token) in tokens.iter().enumerate() {
-        let core = core_word(token);
-        let in_term = spans.iter().any(|span| span.contains(&i));
-        if in_term || core.is_empty() || !FILLERS.contains(&core.as_str()) {
-            out.push((*token).to_string());
-            continue;
-        }
-        if let Some(mark) = terminal_punctuation(token)
-            && let Some(previous) = out.last_mut()
-            && !previous.ends_with(['.', '!', '?'])
-        {
-            previous.push(mark);
-        }
-    }
-    out.join(" ")
+    let mut tokens = tokenize(text, false);
+    cut_sounds(&mut tokens, vocabulary);
+    join(&tokens)
 }
 
-/// Collapse an immediately repeated word to one.
+// ── stutters ────────────────────────────────────────────────────────────────
+
+/// Whether the `len` tokens at `at` in `live` are said again right after, as
+/// a stutter and not on purpose.
+fn stutters(
+    tokens: &[Token],
+    live: &[usize],
+    spans: &[Range<usize>],
+    at: usize,
+    len: usize,
+) -> bool {
+    let Some(both) = live.get(at..at + 2 * len) else {
+        return false;
+    };
+    let (first, second) = both.split_at(len);
+    let core = |at: &usize| tokens[*at].core.as_str();
+    if first.iter().map(core).ne(second.iter().map(core))
+        || first.iter().any(|at| core(at).is_empty())
+    {
+        return false;
+    }
+    if len == 1 {
+        let word = core(&first[0]);
+        let mut letters = word.chars();
+        // A letter said twice is spelling: "L L O Y D".
+        let letter = matches!((letters.next(), letters.next()), (Some(only), None) if only.is_alphabetic())
+            && !matches!(word, "a" | "i");
+        if LEGITIMATE_DOUBLES.contains(&word) || is_number(word) || letter {
+            return false;
+        }
+    } else if first.iter().all(|at| core(at) == core(&first[0]))
+        || first.iter().all(|at| is_number(core(at)))
+    {
+        // One word four times over is the word's own affair ("no, no, no,
+        // no"), and "one two one two" is a count.
+        return false;
+    }
+    // "What am I? I don't know." is two sentences.
+    let two_sentences = first
+        .iter()
+        .chain(&second[..len - 1])
+        .any(|&at| ends_sentence(&tokens[at].text));
+    // A double inside one of the user's terms is said on purpose.
+    let in_term = spans
+        .iter()
+        .any(|span| span.start < at + len && at + len < span.end);
+    !two_sentences && !in_term
+}
+
+/// Mark the second copy of each stutter in `tokens` as cut.
+fn cut_repeats(tokens: &mut [Token], vocabulary: &[String]) {
+    let (mut live, mut spans) = standing(tokens, vocabulary);
+    let mut at = 0;
+    while at < live.len() {
+        let Some(len) = (1..=MAX_REPEAT)
+            .rev()
+            .find(|&len| stutters(tokens, &live, &spans, at, len))
+        else {
+            at += 1;
+            continue;
+        };
+        for &second in &live[at + len..at + 2 * len] {
+            tokens[second].cut = Some(Cut::Repeat);
+        }
+        // What follows the stutter follows the second copy, so its
+        // punctuation is the one that stays: "I, I think" is "I think".
+        let (kept, gone) = (live[at + len - 1], live[at + 2 * len - 1]);
+        let tail = tail_of(&tokens[gone].text).to_string();
+        let body = tokens[kept].text.len() - tail_of(&tokens[kept].text).len();
+        tokens[kept].text.truncate(body);
+        tokens[kept].text.push_str(&tail);
+        // The cut may have brought an earlier stutter together: "a b b a b".
+        (live, spans) = standing(tokens, vocabulary);
+        at = at.saturating_sub(2 * MAX_REPEAT);
+    }
+}
+
+/// Collapse a word, or a phrase of up to four words, said twice in a row.
 ///
-/// When the repeat carries punctuation the first copy does not — "the the," —
-/// the later token wins, so the comma is not dropped along with the stutter.
+/// The first copy stays, with the punctuation of the second, since what
+/// follows the stutter follows the second copy: "the the," is "the,".
+///
+/// Kept as said: the words in [`LEGITIMATE_DOUBLES`], numbers ("twenty twenty
+/// one"), a letter said twice, and a word that ends one sentence and starts
+/// the next ("What am I? I don't know.").
 ///
 /// A double inside one of the user's `vocabulary` terms is said on purpose,
 /// "Bora Bora", and stays. A term does not protect its own stutter: with
 /// "Rust" in the vocabulary, "Rust Rust" is still one word too many.
 #[must_use]
 pub fn dedupe_words(text: &str, vocabulary: &[String]) -> String {
-    let tokens: Vec<&str> = text.split_whitespace().collect();
-    let spans = term_spans(&tokens, vocabulary);
-    let mut out: Vec<String> = Vec::new();
-    let mut previous = String::new();
-    for (i, token) in tokens.iter().enumerate() {
-        let core = core_word(token);
-        let doubled_in_term = spans.iter().any(|span| span.start < i && i < span.end);
-        let repeats = !core.is_empty()
-            && core == previous
-            && !LEGITIMATE_DOUBLES.contains(&core.as_str())
-            && !doubled_in_term;
-        if repeats {
-            // Keep whichever copy carries punctuation; otherwise drop this one.
-            if token.chars().any(|c| !c.is_alphanumeric() && c != '\'')
-                && let Some(last) = out.last_mut()
-            {
-                *last = (*token).to_string();
-            }
-            continue;
-        }
-        previous = core;
-        out.push((*token).to_string());
-    }
-    out.join(" ")
+    let mut tokens = tokenize(text, false);
+    cut_repeats(&mut tokens, vocabulary);
+    join(&tokens)
 }
 
 /// Repair spacing around punctuation, and collapse punctuation pile-ups.
@@ -278,8 +958,16 @@ pub fn fix_punctuation(text: &str) -> String {
                 out.push(ch);
             }
             i += run;
+            // "3.5", "1,000" and "10:30": a mark between two figures is part
+            // of the number.
+            let in_number = run == 1
+                && matches!(ch, '.' | ',' | ':')
+                && i >= 2
+                && chars[i - 2].is_ascii_digit()
+                && chars.get(i).is_some_and(char::is_ascii_digit);
             // Exactly one space after the mark when a word follows it.
             if let Some(next) = chars.get(i)
+                && !in_number
                 && !next.is_whitespace()
                 && !matches!(
                     next,
@@ -466,8 +1154,9 @@ fn match_term(
 #[cfg(test)]
 mod tests {
     use super::{
-        Rules, clean, collapse_whitespace, dedupe_words, fix_punctuation, normalize_unicode,
-        remove_fillers, respell_vocabulary, sentence_case,
+        Cut, FILLERS, KEPT_SOUNDS, Rules, clean, collapse_whitespace, core_word, cuts,
+        dedupe_words, fix_punctuation, normalize_unicode, remove_filler_words, remove_fillers,
+        respell_vocabulary, sentence_case,
     };
 
     fn vocabulary(terms: &[&str]) -> Vec<String> {
@@ -559,7 +1248,348 @@ mod tests {
     #[test]
     fn fillers_are_matched_regardless_of_case_or_punctuation() {
         assert_eq!(remove_fillers("Um, hello", &[]), "hello");
-        assert_eq!(remove_fillers("HMM hello", &[]), "hello");
+        assert_eq!(remove_fillers("HMM HELLO", &[]), "HELLO");
+    }
+
+    #[test]
+    fn every_listed_sound_is_removed() {
+        for sound in FILLERS {
+            assert_eq!(
+                remove_fillers(&format!("I think {sound}, we should"), &[]),
+                "I think we should",
+                "kept: {sound}"
+            );
+        }
+    }
+
+    /// A hum of agreement is one sound however it is written, in one token or
+    /// two. The sounds that mean "no" or "careful" are words and stay.
+    #[test]
+    fn a_hum_of_agreement_goes_in_every_spelling() {
+        for text in ["Mm-hmm, it works", "uh-huh it works", "Uh huh, it works"] {
+            assert_eq!(remove_fillers(text, &[]), "it works", "from: {text}");
+        }
+        assert_eq!(remove_fillers("Uh huh. It works", &[]), "It works");
+        for text in ["uh-uh, not that one", "uh-oh, it broke", "so we go, huh?"] {
+            assert_eq!(remove_fillers(text, &[]), text, "rewrote: {text}");
+        }
+    }
+
+    /// These sounds say something, and "oh" belongs to the word after it:
+    /// "oh no" without it is "no".
+    #[test]
+    fn sounds_that_say_something_stay() {
+        for sound in KEPT_SOUNDS {
+            let text = format!("{sound} no, it works");
+            assert_eq!(remove_fillers(&text, &[]), text);
+            assert!(!FILLERS.contains(sound), "{sound} is on both lists");
+        }
+        for text in [
+            "Oh no, I forgot",
+            "oh well, next time",
+            "four oh one",
+            "wow, it works",
+        ] {
+            assert_eq!(remove_fillers(text, &[]), text, "rewrote: {text}");
+        }
+    }
+
+    /// "mm" and "Ah" are units after a number, and fillers everywhere else.
+    #[test]
+    fn a_unit_after_a_number_stays() {
+        for text in [
+            "the hole is 25 mm deep",
+            "a 100 Ah battery",
+            "twenty five mm wide",
+        ] {
+            assert_eq!(remove_fillers(text, &[]), text, "rewrote: {text}");
+        }
+        assert_eq!(remove_fillers("mm I think so", &[]), "I think so");
+        assert_eq!(
+            remove_fillers("about 25, mm, maybe 30", &[]),
+            "about 25, maybe 30"
+        );
+        assert_eq!(remove_fillers("in 2021 uh we grew", &[]), "in 2021 we grew");
+    }
+
+    /// A word in capitals is an acronym, unless the whole transcript is in
+    /// capitals and they say nothing.
+    #[test]
+    fn a_filler_in_capitals_is_an_acronym() {
+        for text in ["she went to the ER today", "we trained an HMM first"] {
+            assert_eq!(remove_fillers(text, &[]), text, "rewrote: {text}");
+        }
+        assert_eq!(remove_fillers("UM, I THINK SO", &[]), "I THINK SO");
+    }
+
+    /// An ellipsis after a filler is the pause the speaker made, not the end
+    /// of a sentence.
+    #[test]
+    fn an_ellipsis_after_a_filler_stays_a_pause() {
+        assert_eq!(
+            remove_fillers("I was um... thinking", &[]),
+            "I was... thinking"
+        );
+        assert_eq!(remove_fillers("Um... hello", &[]), "hello");
+        assert_eq!(
+            remove_fillers("I was, um... thinking", &[]),
+            "I was, thinking"
+        );
+    }
+
+    /// The comma that led up to the filler goes when the filler's full stop
+    /// takes its place.
+    #[test]
+    fn a_full_stop_handed_back_replaces_the_comma() {
+        assert_eq!(
+            remove_fillers("that is all, um. Next thing", &[]),
+            "that is all. Next thing"
+        );
+        assert_eq!(
+            remove_fillers("is that all, uh? Yes", &[]),
+            "is that all? Yes"
+        );
+    }
+
+    // ── filler words ───────────────────────────────────────────────────────
+
+    /// Removed where a filler, with the result; kept where a word.
+    fn words(removed: &[(&str, &str)], kept: &[&str]) {
+        for (text, want) in removed {
+            assert_eq!(remove_filler_words(text, &[]), *want, "from: {text}");
+        }
+        for text in kept {
+            assert_eq!(remove_filler_words(text, &[]), *text, "rewrote: {text}");
+        }
+    }
+
+    #[test]
+    fn you_know_goes_where_pauses_set_it_off() {
+        words(
+            &[
+                ("it's, you know, hard", "it's, hard"),
+                ("You know, the plan works", "The plan works"),
+                (
+                    "It broke. You know, we start over.",
+                    "It broke. We start over.",
+                ),
+                ("it's hard, you know.", "it's hard."),
+                ("it's hard, you know", "it's hard"),
+            ],
+            &[
+                "you know the answer",
+                "do you know, I forgot",
+                "as you know, it is late",
+                "you know what, let's go",
+                "it's hard, you know?",
+            ],
+        );
+    }
+
+    #[test]
+    fn i_mean_goes_before_a_pause() {
+        words(
+            &[
+                ("I mean, it works", "It works"),
+                (
+                    "It broke. I mean, we start over.",
+                    "It broke. We start over.",
+                ),
+                ("it works, I mean, mostly", "it works, mostly"),
+            ],
+            &[
+                "that's what I mean",
+                "I mean it",
+                "I mean what I say, always",
+                "what do I mean, exactly",
+                "you know what I mean.",
+            ],
+        );
+    }
+
+    #[test]
+    fn like_goes_between_pauses() {
+        words(
+            &[
+                ("it was, like, huge", "it was, huge"),
+                ("Like, I don't know", "I don't know"),
+                ("It broke. Like, we start over.", "It broke. We start over."),
+            ],
+            &[
+                "I like it",
+                "it looks like a banana",
+                "something like, ten of them",
+                "things I like, mostly",
+                "I was like, no way",
+            ],
+        );
+    }
+
+    /// "Like" between commas is also what a list of verbs looks like.
+    #[test]
+    fn like_stays_in_a_list() {
+        words(
+            &[],
+            &[
+                "Like, comment, and subscribe",
+                "I love, like, and respect her",
+                "to see, like, or share a post",
+            ],
+        );
+    }
+
+    #[test]
+    fn basically_goes_when_it_opens_a_sentence() {
+        words(
+            &[
+                ("Basically, it works", "It works"),
+                (
+                    "It broke. Basically, we start over.",
+                    "It broke. We start over.",
+                ),
+            ],
+            &[
+                "it basically works",
+                "Basically it works",
+                "it works, basically, as planned",
+            ],
+        );
+    }
+
+    #[test]
+    fn so_goes_when_it_opens_the_text_with_a_pause() {
+        words(
+            &[
+                ("So, the plan is set", "The plan is set"),
+                ("so, the plan is set", "the plan is set"),
+                ("So... the plan is set", "The plan is set"),
+            ],
+            &[
+                "So we stayed home",
+                "so that we can ship, we test",
+                "So far, so good",
+                "It rained. So, we stayed home.",
+                "it rained, so, we stayed home",
+                "So.",
+                "So?",
+            ],
+        );
+    }
+
+    #[test]
+    fn okay_so_goes_when_it_opens_the_text() {
+        words(
+            &[
+                ("Okay, so the plan is set", "The plan is set"),
+                ("okay so the plan is set", "the plan is set"),
+                ("Ok so, here it is", "Here it is"),
+            ],
+            &[
+                "Okay, I will",
+                "Okay.",
+                "Okay. So we start.",
+                "is that okay so far",
+                "okay so",
+            ],
+        );
+    }
+
+    /// The words this rule could have listed and does not: each is a real
+    /// word too often, or too rare to have been measured.
+    #[test]
+    fn other_fillers_of_speech_are_left_alone() {
+        words(
+            &[],
+            &[
+                "Well, I think so",
+                "Okay, see you at five",
+                "Right, let's go",
+                "Actually, make it Tuesday",
+                "Honestly, I don't mind",
+                "it's kind of big",
+                "we sort of agreed",
+                "Yeah, that works",
+                "Oh, and bring the charger",
+            ],
+        );
+    }
+
+    /// Fillers come in rows, and each one stands at the start once the ones
+    /// before it are gone.
+    #[test]
+    fn fillers_in_a_row_all_go() {
+        words(
+            &[
+                ("So, you know, I mean, it works.", "It works."),
+                ("Okay, so, basically, it works.", "It works."),
+                ("you know, you know, it's hard", "it's hard"),
+                ("it's, like like, really hard", "it's, really hard"),
+                ("it's hard, like, you know", "it's hard"),
+            ],
+            &[],
+        );
+    }
+
+    /// A filler sound is not a word: the rule looks through it for the start
+    /// of the text, and leaves it for its own rule.
+    #[test]
+    fn filler_sounds_are_looked_through() {
+        assert_eq!(
+            remove_filler_words("Um, so, the plan is set", &[]),
+            "Um, the plan is set"
+        );
+        assert_eq!(
+            remove_filler_words("it's hard, uh, you know, to say", &[]),
+            "it's hard, uh, to say"
+        );
+    }
+
+    /// A text of nothing but fillers is an answer: "You know." says something.
+    #[test]
+    fn a_text_of_nothing_but_filler_words_stays() {
+        words(
+            &[],
+            &["You know.", "So, you know.", "I mean, like, you know"],
+        );
+    }
+
+    /// What somebody is quoted as saying stays as they said it.
+    #[test]
+    fn a_quoted_filler_stays() {
+        words(
+            &[],
+            &[
+                "she said, \"you know, it works\"",
+                "the song is 'Like, Wow'",
+                "it's (you know, the old one) fine",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_term_is_never_removed_as_a_filler_word() {
+        let terms = vocabulary(&["You Know", "Like"]);
+        for text in ["we played, You Know, twice", "press, Like, twice"] {
+            assert_eq!(remove_filler_words(text, &terms), text, "rewrote: {text}");
+        }
+        assert_eq!(
+            remove_filler_words("I mean, press Like twice", &terms),
+            "Press Like twice"
+        );
+    }
+
+    /// Without punctuation nothing says where the speaker paused, so the rule
+    /// removes almost nothing.
+    #[test]
+    fn a_transcript_without_punctuation_keeps_its_filler_words() {
+        words(
+            &[("okay so the plan is set", "the plan is set")],
+            &[
+                "so the plan is you know to ship",
+                "i mean it works like you know mostly",
+                "basically it works",
+            ],
+        );
     }
 
     // ── dedupe ─────────────────────────────────────────────────────────────
@@ -595,12 +1625,116 @@ mod tests {
         );
     }
 
+    /// What follows the stutter follows its second copy, so that copy's
+    /// punctuation stays; the first copy keeps its capital.
+    #[test]
+    fn a_stutter_keeps_the_punctuation_of_its_second_copy() {
+        assert_eq!(dedupe_words("I, I think so", &[]), "I think so");
+        assert_eq!(dedupe_words("The the, cat sat", &[]), "The, cat sat");
+        assert_eq!(dedupe_words("it it. Next", &[]), "it. Next");
+    }
+
+    #[test]
+    fn a_stuttered_phrase_collapses() {
+        for (text, want) in [
+            ("I think I think we should", "I think we should"),
+            ("Because if you, if you add one", "Because if you add one"),
+            ("Would be would be nice", "Would be nice"),
+            ("it will, it will, it will be fine", "it will be fine"),
+            ("we went to the to the store", "we went to the store"),
+            (
+                "I can't remember the I can't remember the names",
+                "I can't remember the names",
+            ),
+            ("we can can we can do it", "we can do it"),
+        ] {
+            assert_eq!(dedupe_words(text, &[]), want, "from: {text}");
+        }
+    }
+
+    /// A number said twice is two numbers.
+    #[test]
+    fn doubled_numbers_survive() {
+        for text in [
+            "in twenty twenty one",
+            "one point eight eight",
+            "call nine one one",
+            "a 50 50 chance",
+            "double oh oh seven",
+            "one two one two",
+        ] {
+            assert_eq!(dedupe_words(text, &[]), text, "rewrote: {text}");
+        }
+        assert_eq!(dedupe_words("the two the two of us", &[]), "the two of us");
+    }
+
+    /// The last word of one sentence and the first of the next are two
+    /// words.
+    #[test]
+    fn a_word_doubled_across_a_sentence_end_survives() {
+        for text in [
+            "What am I? I don't know.",
+            "It ends in telecom. Telecom grew.",
+            "Thank you. Thank you.",
+            "ask J. J. Park",
+        ] {
+            assert_eq!(dedupe_words(text, &[]), text, "rewrote: {text}");
+        }
+        assert_eq!(dedupe_words("the... the cat", &[]), "the cat");
+    }
+
+    /// Said twice on purpose, for emphasis or because that is the word.
+    #[test]
+    fn emphasis_and_spelling_survive() {
+        for text in [
+            "a very, very good day",
+            "really really simple",
+            "Yeah, yeah, I know",
+            "no, no, no, no",
+            "bye bye",
+            "ha ha, good one",
+            "spelled L L O Y D",
+        ] {
+            assert_eq!(dedupe_words(text, &[]), text, "rewrote: {text}");
+        }
+    }
+
+    /// "is is" was a stutter at every place it was measured, so it is not
+    /// among the exceptions.
+    #[test]
+    fn a_doubled_is_collapses() {
+        assert_eq!(
+            dedupe_words("the wheel is is useful", &[]),
+            "the wheel is useful"
+        );
+        assert_eq!(dedupe_words("it was was late", &[]), "it was late");
+        assert_eq!(dedupe_words("a a plan", &[]), "a plan");
+    }
+
     // ── punctuation ────────────────────────────────────────────────────────
 
     #[test]
     fn spacing_around_punctuation_is_repaired() {
         assert_eq!(fix_punctuation("hello , world ."), "hello, world.");
         assert_eq!(fix_punctuation("wait.what"), "wait. what");
+    }
+
+    /// A mark between two figures belongs to the number, and the mark that
+    /// ends the sentence after it still gets its space.
+    #[test]
+    fn a_mark_inside_a_number_stays_where_it_is() {
+        for text in ["3.5", "1,000,000", "10:30", "version 1.2.3", "$1,299.99."] {
+            assert_eq!(fix_punctuation(text), text, "rewrote: {text}");
+        }
+        assert_eq!(
+            fix_punctuation("it costs 3.5 ,or 4.Then 5"),
+            "it costs 3.5, or 4. Then 5"
+        );
+        assert_eq!(fix_punctuation("from 1 , 2 and 3"), "from 1, 2 and 3");
+        assert_eq!(
+            clean("um it grew 3.5 percent by 10:30", &Rules::default(), &[]),
+            "It grew 3.5 percent by 10:30"
+        );
     }
 
     #[test]
@@ -696,6 +1830,7 @@ mod tests {
         let off = Rules {
             normalize_unicode: false,
             remove_fillers: false,
+            remove_filler_words: false,
             dedupe_words: false,
             fix_punctuation: false,
             collapse_whitespace: false,
@@ -704,6 +1839,103 @@ mod tests {
         };
         assert_eq!(clean(raw, &off, &[]), raw, "all rules off must be a no-op");
     }
+
+    /// Every rule on: what a user gets who switches the filler words on too.
+    fn all_rules() -> Rules {
+        Rules {
+            remove_filler_words: true,
+            ..Rules::default()
+        }
+    }
+
+    /// The filler words are the one rule a user has to ask for.
+    #[test]
+    fn filler_words_stay_until_the_rule_is_switched_on() {
+        let raw = "so, i think that, you know, we should ship it , today .";
+        assert_eq!(
+            clean(raw, &Rules::default(), &[]),
+            "So, I think that, you know, we should ship it, today."
+        );
+        assert_eq!(
+            clean(raw, &all_rules(), &[]),
+            "I think that, we should ship it, today."
+        );
+    }
+
+    /// The three token rules feed each other: the filler word goes first,
+    /// which brings the stutter together.
+    #[test]
+    fn the_token_rules_work_together() {
+        assert_eq!(
+            clean(
+                "Um, so, I, you know, I think, uh, it it works.",
+                &all_rules(),
+                &[]
+            ),
+            "I think, it works."
+        );
+        assert_eq!(
+            clean("okay so um the plan , like , works", &all_rules(), &[]),
+            "The plan, works"
+        );
+    }
+
+    /// A mark that stands alone belongs to the word before it, so the rules
+    /// see the pause it writes.
+    #[test]
+    fn a_mark_standing_alone_counts_as_a_pause() {
+        assert_eq!(
+            clean("it is , you know , hard .", &all_rules(), &[]),
+            "It is, hard."
+        );
+        assert_eq!(
+            clean("that is all , um . next thing", &Rules::default(), &[]),
+            "That is all. Next thing"
+        );
+    }
+
+    /// The promise the README makes: a word comes out only if it went in, and
+    /// in the same order.
+    #[test]
+    fn no_rule_ever_adds_a_word() {
+        let said = |text: &str| -> Vec<String> {
+            text.split_whitespace()
+                .map(core_word)
+                .filter(|word| !word.is_empty())
+                .collect()
+        };
+        for raw in SPEECH {
+            for rules in [Rules::default(), all_rules()] {
+                let cleaned = clean(raw, &rules, &[]);
+                let mut given = said(raw).into_iter();
+                for word in said(&cleaned) {
+                    assert!(
+                        given.any(|candidate| candidate == word),
+                        "{word:?} was not said, or not there: {raw:?} -> {cleaned:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Made-up dictation with everything the token rules look for in it.
+    const SPEECH: &[&str] = &[
+        "um so, i i think that, you know, we should  ship it , today .",
+        "Okay, so, basically, I mean, it works. You know, mostly.",
+        "So, um, you know, I, I think I think it's, like, fine, you know.",
+        "I, you know, I think so",
+        "it's, like like, really hard, you know",
+        "You know, so, the plan is is set. Uh huh.",
+        "we can can we can do it, mm-hmm, in twenty twenty one",
+        "So, so the plan, I mean, the plan is, um... simple",
+        "Like, comment, and subscribe. Like, really.",
+        "What am I? I don't know. You know?",
+        "Oh no, the the ER is 25 mm, like, away",
+        "you know you know, it's it's, it's fine",
+        "So. Um. Okay, so.",
+        "I mean, I mean it. I mean, I do.",
+        "\"So, you know,\" she said, \"it works.\"",
+    ];
 
     /// Rules are independent: switching one off leaves the others working.
     #[test]
@@ -737,6 +1969,43 @@ mod tests {
             let twice = clean(&once, &Rules::default(), &[]);
             assert_eq!(once, twice, "second pass changed: {raw:?} -> {once:?}");
         }
+    }
+
+    /// The same with the filler words on, where one rule's cut is the next
+    /// rule's chance: "I, you know, I think" must not need two passes.
+    #[test]
+    fn cleaning_with_filler_words_is_idempotent() {
+        for raw in SPEECH {
+            for rules in [Rules::default(), all_rules()] {
+                let once = clean(raw, &rules, &[]);
+                let twice = clean(&once, &rules, &[]);
+                assert_eq!(once, twice, "second pass changed: {raw:?} -> {once:?}");
+            }
+        }
+    }
+
+    /// The cuts name the rule that made them, token by token of the text as
+    /// given.
+    #[test]
+    fn cuts_say_which_rule_took_each_token() {
+        assert_eq!(
+            cuts("So, um, the the plan, you know, works.", &all_rules(), &[]),
+            [
+                Some(Cut::Word),
+                Some(Cut::Sound),
+                None,
+                Some(Cut::Repeat),
+                None,
+                Some(Cut::Word),
+                Some(Cut::Word),
+                None,
+            ]
+        );
+        assert_eq!(
+            cuts("So, um, the the plan", &Rules::default(), &[]),
+            [None, Some(Cut::Sound), None, Some(Cut::Repeat), None]
+        );
+        assert_eq!(cuts("", &all_rules(), &[]), Vec::new());
     }
 
     /// A transcript of nothing but fillers cleans to nothing. The daemon reads

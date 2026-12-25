@@ -17,7 +17,7 @@
     entrypoint = "tidy.wasm"
     contract = "v2"
     license = "GPL-3.0-only"
-    description = "Tidies up dictated text before it is typed. Removes filler sounds, collapses stutters, repairs punctuation and spacing, fixes sentence casing, and spells your vocabulary your way."
+    description = "Tidies up dictated text before it is typed. Removes filler sounds, collapses stutters, repairs punctuation and spacing, fixes sentence casing, and spells your vocabulary your way. It can also remove filler words such as \"you know\" and \"I mean\"."
 
 [assets]
     # Filename of the wasm component attached to the GitHub release. The indexer
@@ -30,8 +30,10 @@
     allowed_hosts = []
 
     # One option per rule, so a user who disagrees with one can switch it off
-    # without losing the rest. All default to on: a post-processor the user
-    # deliberately enabled is being asked to clean up.
+    # without losing the rest. All but one default to on: a post-processor the
+    # user deliberately enabled is being asked to clean up. The filler words
+    # default to off, because that rule alone removes words, and words such as
+    # "you know" are also written on purpose.
 
 [[options]]
     name = "normalize_unicode"
@@ -43,14 +45,21 @@
 [[options]]
     name = "remove_fillers"
     label = "Remove filler sounds"
-    description = "Drop vocalized fillers: um, uh, erm, hmm and similar. Only sounds are removed — words like \"like\" and \"so\" are left alone, since no rule can tell a filler from the real word."
+    description = "Drop vocalized fillers: um, uh, erm, hmm, mm-hmm, ugh and similar. Only sounds are removed. Sounds that say something, such as \"oh\" and \"huh\", stay, and so do \"25 mm\" and acronyms such as \"ER\"."
     type = "bool"
     default = true
 
 [[options]]
+    name = "remove_filler_words"
+    label = "Remove filler words"
+    description = "Drop \"you know\", \"I mean\" and \"like\" where commas set them off, \"basically\" opening a sentence, and \"so\" or \"okay so\" opening the dictation. Where they are real words they stay: \"I like it\", \"you know the answer\". It goes by the commas your transcription model writes, so it does little with a model that writes none."
+    type = "bool"
+    default = false
+
+[[options]]
     name = "dedupe_words"
     label = "Collapse stutters"
-    description = "Collapse an immediately repeated word (\"the the\" becomes \"the\"). Words that legitimately double, such as \"had had\" and \"that that\", are exempt."
+    description = "Collapse a word or short phrase said twice in a row (\"the the\" becomes \"the\", \"I think I think\" becomes \"I think\"). Numbers and words that legitimately double, such as \"had had\" and \"very, very\", are exempt."
     type = "bool"
     default = true
 
